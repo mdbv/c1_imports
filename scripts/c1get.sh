@@ -33,6 +33,8 @@ SFTP_PORT="${SFTP_PORT:-22}"
 SFTP_USER="${SFTP_USER}"
 SFTP_PASS="${SFTP_PASS}"
 SFTP_REMOTE_DIR="${SFTP_REMOTE_DIR:-.}"
+# Hard stop for one lftp run. Without it, lftp's own retries never return.
+SYNC_ATTEMPT_TIMEOUT="${SYNC_ATTEMPT_TIMEOUT:-30m}"
 
 # Track performance
 start_time=$(date +%s)
@@ -68,16 +70,24 @@ retry_operation() {
     local delay=5
     local cmd="$1"
     local log_cmd="$2"
+    local status note
 
     while [ $attempt -le $max_attempts ]; do
         log "INFO" "Attempt $attempt of $max_attempts: ${log_cmd:-$cmd}"
         eval "$cmd"
+        status=$?
 
-        if [ $? -eq 0 ]; then
+        if [ "$status" -eq 0 ]; then
             return 0
         fi
 
-        log "WARN" "Attempt $attempt failed, retrying in $delay seconds..."
+        note=""
+        if [ "$status" -eq 124 ]; then
+            note=" (124 means the attempt hit the SYNC_ATTEMPT_TIMEOUT deadline and was stopped)"
+        elif [ "$status" -eq 137 ]; then
+            note=" (137 means the attempt was killed after that deadline)"
+        fi
+        log "WARN" "Attempt $attempt failed with exit code ${status}${note}, retrying in $delay seconds..."
         sleep $delay
         attempt=$((attempt + 1))
         delay=$((delay * 2))  # Exponential backoff
@@ -95,10 +105,15 @@ redact_log() {
 }
 
 run_sftp() {
-    lftp -u "${SFTP_USER},${SFTP_PASS}" \
-        "sftp://${SFTP_HOST}:${SFTP_PORT}" \
-        -e "set sftp:auto-confirm yes; mirror --verbose --only-newer --delete ${SFTP_REMOTE_DIR} ${STAGING_DIR}; quit" \
-        2>&1 | redact_log >> "${LOG_FILE}"
+    # lftp starts ssh in a new session, so timeout's signal does not reach ssh.
+    # Close the lock fd on both sides of the pipe so neither lftp/ssh nor the
+    # log filter can keep the flock. The pty hangup still ends ssh when lftp
+    # exits. PIPESTATUS[0] is timeout's status; the pipe would otherwise hide it.
+    timeout --kill-after=30 "${SYNC_ATTEMPT_TIMEOUT}" \
+        lftp -u "${SFTP_USER},${SFTP_PASS}" \
+            "sftp://${SFTP_HOST}:${SFTP_PORT}" \
+            -e "${LFTP_CMDS}" \
+            9>&- 2>&1 | redact_log >> "${LOG_FILE}" 9>&-
     return "${PIPESTATUS[0]}"
 }
 
@@ -153,7 +168,10 @@ check_vars "SFTP_HOST" "SFTP_USER" "SFTP_PASS"
 log "INFO" "Starting SFTP sync from ${SFTP_HOST}:${SFTP_REMOTE_DIR}"
 
 # Execute the SFTP command with retry. The logged command omits the login name.
-SFTP_LOG_CMD="lftp sftp://${SFTP_HOST}:${SFTP_PORT} -e \"set sftp:auto-confirm yes; mirror --verbose --only-newer --delete ${SFTP_REMOTE_DIR} ${STAGING_DIR}; quit\""
+# Default connect-program is "ssh -a -x"; those flags stay, plus the deadlines.
+LFTP_CMDS="set net:timeout 30; set net:max-retries 2; set net:reconnect-interval-base 5; set net:persist-retries 0; set sftp:connect-program \"ssh -a -x -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=3\"; set sftp:auto-confirm yes; mirror --verbose --only-newer --delete ${SFTP_REMOTE_DIR} ${STAGING_DIR}; quit"
+lftp_cmds_quoted=${LFTP_CMDS//\"/\\\"}
+SFTP_LOG_CMD="timeout --kill-after=30 ${SYNC_ATTEMPT_TIMEOUT} lftp sftp://${SFTP_HOST}:${SFTP_PORT} -e \"${lftp_cmds_quoted}\""
 
 if ! retry_operation "run_sftp" "$SFTP_LOG_CMD"; then
     handle_error "SFTP sync failed after multiple attempts"
