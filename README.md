@@ -28,7 +28,7 @@ cp .env.example .env
 Fill in `.env`:
 
 - `SFTP_HOST`, `SFTP_USER`, `SFTP_PASS`, and optionally `SFTP_PORT` and `SFTP_REMOTE_DIR`
-- `SYNC_ATTEMPT_TIMEOUT` — hard stop for one SFTP attempt (default `30m`)
+- `SYNC_ATTEMPT_TIMEOUT` — hard stop for one SFTP attempt (default `30m`). Zero and other non-durations are rejected before the sync starts
 - `BASE_URL` — the https URL of the site, as users and Entra see it
 - `SESSION_SECRET` — `openssl rand -hex 32`
 - `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, `ENTRA_GROUP_ID`

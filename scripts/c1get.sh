@@ -6,6 +6,34 @@ LOCAL_DIR="${LOCAL_DIR:-/app/files}"
 STAGING_DIR="${STAGING_DIR:-/app/state/sftp-staging}"
 LOCK_FILE="${LOCK_FILE:-/var/lock/c1get.lock}"
 LATEST_LOG_LINK="${LOG_DIR}/sftp_sync_latest.log"
+# Hard stop for one lftp run. Without it, lftp's own retries never return.
+# GNU timeout treats 0 as "no deadline", which brings the hang back.
+SYNC_ATTEMPT_TIMEOUT="${SYNC_ATTEMPT_TIMEOUT:-30m}"
+
+# A positive number, optional fraction, optional s/m/h/d. Nothing else.
+valid_attempt_timeout() {
+    local value=$1 number
+    [[ "${value}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)[smhd]?$ ]] || return 1
+    number=${value%[smhd]}
+    awk -v n="${number}" 'BEGIN { exit !(n+0 > 0) }'
+}
+
+if ! valid_attempt_timeout "${SYNC_ATTEMPT_TIMEOUT}"; then
+    mkdir -p "${LOG_DIR}"
+    TIMESTAMP=$(date -u '+%Y%m%d_%H%M%S')
+    LOG_FILE="${LOG_DIR}/sftp_sync_${TIMESTAMP}.log"
+    ln -sf "${LOG_FILE}" "${LATEST_LOG_LINK}"
+    timestamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    if [[ "${SYNC_ATTEMPT_TIMEOUT}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)[smhd]?$ ]]; then
+        reason="zero disables the deadline and the sync would hang again"
+    else
+        reason="it is not a positive number with an optional s, m, h, or d suffix"
+    fi
+    message="[${timestamp}] [ERROR] SYNC_ATTEMPT_TIMEOUT='${SYNC_ATTEMPT_TIMEOUT}' is invalid: ${reason}. Examples: 30m, 90s."
+    echo "${message}" >> "${LOG_FILE}"
+    echo "${message}" >&2
+    exit 1
+fi
 
 mkdir -p "${LOG_DIR}" "${LOCAL_DIR}" "${STAGING_DIR}" "$(dirname "${LOCK_FILE}")"
 
@@ -33,8 +61,6 @@ SFTP_PORT="${SFTP_PORT:-22}"
 SFTP_USER="${SFTP_USER}"
 SFTP_PASS="${SFTP_PASS}"
 SFTP_REMOTE_DIR="${SFTP_REMOTE_DIR:-.}"
-# Hard stop for one lftp run. Without it, lftp's own retries never return.
-SYNC_ATTEMPT_TIMEOUT="${SYNC_ATTEMPT_TIMEOUT:-30m}"
 
 # Track performance
 start_time=$(date +%s)
@@ -79,6 +105,11 @@ retry_operation() {
 
         if [ "$status" -eq 0 ]; then
             return 0
+        fi
+
+        # timeout's own failures will not change on a retry.
+        if [ "$status" -eq 125 ] || [ "$status" -eq 126 ] || [ "$status" -eq 127 ]; then
+            handle_error "Attempt ${attempt} failed with exit code ${status}; not retrying (125: timeout itself failed, 126: command cannot be invoked, 127: command not found)"
         fi
 
         note=""
@@ -169,7 +200,10 @@ log "INFO" "Starting SFTP sync from ${SFTP_HOST}:${SFTP_REMOTE_DIR}"
 
 # Execute the SFTP command with retry. The logged command omits the login name.
 # Default connect-program is "ssh -a -x"; those flags stay, plus the deadlines.
-LFTP_CMDS="set net:timeout 30; set net:max-retries 2; set net:reconnect-interval-base 5; set net:persist-retries 0; set sftp:connect-program \"ssh -a -x -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=3\"; set sftp:auto-confirm yes; mirror --verbose --only-newer --delete ${SFTP_REMOTE_DIR} ${STAGING_DIR}; quit"
+# xfer:use-temp-file writes .in.<basename> in the same directory and renames it
+# onto the final name only after the transfer finishes. A killed attempt then
+# cannot leave a truncated file that mirror --only-newer would skip.
+LFTP_CMDS="set net:timeout 30; set net:max-retries 2; set net:reconnect-interval-base 5; set net:persist-retries 0; set xfer:use-temp-file yes; set sftp:connect-program \"ssh -a -x -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=3\"; set sftp:auto-confirm yes; mirror --verbose --only-newer --delete ${SFTP_REMOTE_DIR} ${STAGING_DIR}; quit"
 lftp_cmds_quoted=${LFTP_CMDS//\"/\\\"}
 SFTP_LOG_CMD="timeout --kill-after=30 ${SYNC_ATTEMPT_TIMEOUT} lftp sftp://${SFTP_HOST}:${SFTP_PORT} -e \"${lftp_cmds_quoted}\""
 

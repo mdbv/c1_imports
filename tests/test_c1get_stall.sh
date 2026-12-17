@@ -17,6 +17,10 @@ sync_pid=
 port=
 syn_port=
 log=
+proxy_pid=
+sshd_pidfile=
+chroot_dir=
+sftp_user=
 
 cleanup() {
     local rc=$?
@@ -36,6 +40,19 @@ cleanup() {
         sudo -n iptables -D OUTPUT -p tcp -d 127.0.0.1 --dport "${syn_port}" -j DROP 2>/dev/null || true
         pkill -f "sftp://127.0.0.1:${syn_port}" 2>/dev/null || true
         pkill -f " -p ${syn_port} " 2>/dev/null || true
+    fi
+    if [[ -n "${proxy_pid}" ]]; then
+        kill -TERM "${proxy_pid}" 2>/dev/null || true
+        wait "${proxy_pid}" 2>/dev/null || true
+    fi
+    if [[ -n "${sshd_pidfile}" && -f "${sshd_pidfile}" ]]; then
+        sudo -n kill "$(cat "${sshd_pidfile}")" 2>/dev/null || true
+    fi
+    if [[ -n "${sftp_user}" ]]; then
+        sudo -n userdel -f "${sftp_user}" 2>/dev/null || true
+    fi
+    if [[ -n "${chroot_dir}" ]]; then
+        sudo -n rm -rf "${chroot_dir}"
     fi
     rm -rf "${tmpdir}"
     exit "${rc}"
@@ -188,6 +205,7 @@ run_attempt() {
     grep -q "net:timeout 30" "${log}" || fail "${label}: net:timeout was not logged"
     grep -q "net:max-retries 2" "${log}" || fail "${label}: net:max-retries was not logged"
     grep -q "ConnectTimeout=20" "${log}" || fail "${label}: ConnectTimeout was not logged"
+    grep -q "xfer:use-temp-file yes" "${log}" || fail "${label}: xfer:use-temp-file was not logged"
     grep -q -- "--only-newer --delete" "${log}" || fail "${label}: mirror flags changed"
     if grep -q "fakepass" "${log}"; then
         fail "${label}: password leaked into the log"
@@ -226,6 +244,250 @@ run_attempt() {
     fi
     echo "${label}: lock released, no ssh left"
 }
+
+# A bad deadline must exit before the lock and before any attempt.
+reject_timeout() {
+    local value=$1
+    local slug log_dir lock_file staging start now elapsed rc logfile
+    slug=$(printf '%s' "${value}" | tr -c 'A-Za-z0-9._-' _)
+    log_dir="${tmpdir}/bad-${slug}/log"
+    lock_file="${tmpdir}/bad-${slug}/c1get.lock"
+    staging="${tmpdir}/bad-${slug}/staging"
+    mkdir -p "${log_dir}"
+    start=$(date +%s.%N)
+    SFTP_HOST=127.0.0.1 \
+    SFTP_PORT=1 \
+    SFTP_USER=fakeuser \
+    SFTP_PASS=fakepass \
+    LOG_DIR="${log_dir}" \
+    LOCAL_DIR="${tmpdir}/bad-${slug}/files" \
+    STAGING_DIR="${staging}" \
+    LOCK_FILE="${lock_file}" \
+    SYNC_ATTEMPT_TIMEOUT="${value}" \
+        bash "${script}" >"${tmpdir}/bad-${slug}/stdout" 2>"${tmpdir}/bad-${slug}/stderr" || rc=$?
+    rc=${rc:-0}
+    now=$(date +%s.%N)
+    elapsed=$(awk -v s="${start}" -v n="${now}" 'BEGIN { printf "%.2f", n - s }')
+    [[ "${rc}" -ne 0 ]] || fail "timeout '${value}' exited 0"
+    if awk -v e="${elapsed}" 'BEGIN { exit !(e > 2) }'; then
+        fail "timeout '${value}' took ${elapsed}s; validation should be immediate"
+    fi
+    logfile=$(find "${log_dir}" -maxdepth 1 -name 'sftp_sync_*.log' -type f | head -1)
+    [[ -n "${logfile}" ]] || fail "timeout '${value}' wrote no log"
+    grep -q "\[ERROR\] SYNC_ATTEMPT_TIMEOUT='${value}'" "${logfile}" || fail "timeout '${value}' log missing ERROR"
+    if grep -q "Attempt 1 of 3" "${logfile}"; then
+        fail "timeout '${value}' started an attempt"
+    fi
+    if grep -q "Starting SFTP" "${logfile}"; then
+        fail "timeout '${value}' started the sync"
+    fi
+    [[ ! -e "${lock_file}" ]] || fail "timeout '${value}' took the lock"
+    [[ ! -d "${staging}" ]] || fail "timeout '${value}' created the staging directory"
+    echo "reject '${value}': exit ${rc} in ${elapsed}s"
+}
+
+echo "=== reject SYNC_ATTEMPT_TIMEOUT before any attempt ==="
+reject_timeout 0
+reject_timeout 0s
+reject_timeout 0m
+reject_timeout 0.0
+reject_timeout bogus
+reject_timeout -1
+
+echo "=== timeout exit 127 (lftp not on PATH) ==="
+nolftp="${tmpdir}/nolftp-bin"
+mkdir -p "${nolftp}"
+for cmd in timeout flock date mkdir dirname ln sleep grep find awk; do
+    src=$(command -v "${cmd}") || fail "missing ${cmd} on PATH"
+    ln -s "${src}" "${nolftp}/${cmd}"
+done
+[[ ! -e "${nolftp}/lftp" ]] || fail "limited PATH still contains lftp"
+miss_log="${tmpdir}/miss/log"
+miss_lock="${tmpdir}/miss/c1get.lock"
+mkdir -p "${miss_log}"
+start=$(date +%s.%N)
+rc=0
+PATH="${nolftp}" \
+SFTP_HOST=127.0.0.1 \
+SFTP_PORT=1 \
+SFTP_USER=fakeuser \
+SFTP_PASS=fakepass \
+LOG_DIR="${miss_log}" \
+LOCAL_DIR="${tmpdir}/miss/files" \
+STAGING_DIR="${tmpdir}/miss/staging" \
+LOCK_FILE="${miss_lock}" \
+SYNC_ATTEMPT_TIMEOUT=3s \
+    /usr/bin/bash "${script}" >"${tmpdir}/miss/stdout" 2>"${tmpdir}/miss/stderr" || rc=$?
+rc=${rc:-0}
+now=$(date +%s.%N)
+elapsed=$(awk -v s="${start}" -v n="${now}" 'BEGIN { printf "%.2f", n - s }')
+[[ "${rc}" -ne 0 ]] || fail "missing lftp exited 0"
+if awk -v e="${elapsed}" 'BEGIN { exit !(e > 3) }'; then
+    fail "missing lftp took ${elapsed}s; expected no retry sleep"
+fi
+log=$(find "${miss_log}" -maxdepth 1 -name 'sftp_sync_*.log' -type f | head -1)
+[[ -n "${log}" ]] || fail "missing lftp wrote no log"
+grep -q "Attempt 1 of 3" "${log}" || fail "missing lftp did not log attempt 1"
+grep -q "exit code 127" "${log}" || fail "missing lftp did not log exit code 127"
+grep -q "not retrying" "${log}" || fail "missing lftp did not say it would not retry"
+if grep -q "Attempt 2 of 3" "${log}"; then
+    fail "missing lftp started attempt 2"
+fi
+if grep -q "retrying in" "${log}"; then
+    fail "missing lftp slept and retried"
+fi
+echo "missing lftp: exit ${rc} in ${elapsed}s"
+echo "----- missing lftp log -----"
+cat "${log}"
+log=
+
+# A killed mirror must not leave the final name. lftp writes .in.<basename>
+# and renames it only when the transfer finishes.
+echo "=== killed transfer leaves no final file ==="
+if [[ ! -x /usr/sbin/sshd ]] || ! sudo -n true 2>/dev/null; then
+    echo "SKIP temp-file: sshd or passwordless sudo is not available"
+else
+    sftp_user=c1sftp
+    chroot_dir=$(sudo -n mktemp -d /home/c1sftp-root.XXXXXX) || fail "could not create a root-owned chroot"
+    sudo -n mkdir -p "${chroot_dir}/incoming" /run/sshd
+    sudo -n chown root:root "${chroot_dir}"
+    sudo -n chmod 755 "${chroot_dir}"
+    sudo -n dd if=/dev/urandom of="${chroot_dir}/incoming/payload.dat" bs=1024 count=2048 status=none
+    sudo -n userdel -f "${sftp_user}" 2>/dev/null || true
+    sudo -n useradd -M -d /incoming -s /usr/sbin/nologin "${sftp_user}"
+    sudo -n chown -R "${sftp_user}:${sftp_user}" "${chroot_dir}/incoming"
+    echo "${sftp_user}:fakepass" | sudo -n chpasswd
+    ssh-keygen -t ed25519 -f "${tmpdir}/hostkey" -N '' -q
+    sshd_port=$(python3 - << 'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)
+    sshd_pidfile="${tmpdir}/sshd.pid"
+    cat > "${tmpdir}/sshd_config" << EOF
+Port ${sshd_port}
+ListenAddress 127.0.0.1
+HostKey ${tmpdir}/hostkey
+PidFile ${sshd_pidfile}
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+UsePAM yes
+PermitRootLogin no
+AllowUsers ${sftp_user}
+ChrootDirectory ${chroot_dir}
+Subsystem sftp internal-sftp
+StrictModes no
+PubkeyAuthentication no
+PrintMotd no
+EOF
+    sudo -n /usr/sbin/sshd -f "${tmpdir}/sshd_config" || fail "sshd did not start"
+    python3 - "${tmpdir}/proxyport" "${sshd_port}" << 'PY' &
+import socket, sys, threading, time
+listen = socket.socket()
+listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listen.bind(("127.0.0.1", 0))
+listen.listen(8)
+with open(sys.argv[1], "w", encoding="ascii") as handle:
+    handle.write(str(listen.getsockname()[1]))
+upstream_port = int(sys.argv[2])
+
+def relay(src, dst, slow):
+    sent = 0
+    try:
+        while True:
+            data = src.recv(512)
+            if not data:
+                break
+            dst.sendall(data)
+            sent += len(data)
+            if slow and sent > 8000:
+                time.sleep(0.02)
+    except Exception:
+        pass
+
+def handle(client):
+    upstream = socket.create_connection(("127.0.0.1", upstream_port))
+    threading.Thread(target=relay, args=(client, upstream, False), daemon=True).start()
+    relay(upstream, client, True)
+
+while True:
+    client, _addr = listen.accept()
+    threading.Thread(target=handle, args=(client,), daemon=True).start()
+PY
+    proxy_pid=$!
+    for _ in $(seq 1 50); do
+        [[ -s "${tmpdir}/proxyport" ]] && break
+        sleep 0.05
+    done
+    proxy_port=$(cat "${tmpdir}/proxyport")
+    [[ -n "${proxy_port}" ]] || fail "throttle proxy did not bind"
+    tf_log="${tmpdir}/tempfile/log"
+    tf_stage="${tmpdir}/tempfile/staging"
+    mkdir -p "${tf_log}" "${tmpdir}/tempfile/files" "${tf_stage}"
+    SFTP_HOST=127.0.0.1 \
+    SFTP_PORT="${proxy_port}" \
+    SFTP_USER="${sftp_user}" \
+    SFTP_PASS=fakepass \
+    SFTP_REMOTE_DIR=. \
+    LOG_DIR="${tf_log}" \
+    LOCAL_DIR="${tmpdir}/tempfile/files" \
+    STAGING_DIR="${tf_stage}" \
+    LOCK_FILE="${tmpdir}/tempfile/c1get.lock" \
+    SYNC_ATTEMPT_TIMEOUT=4s \
+        bash "${script}" >"${tmpdir}/tempfile/stdout" 2>"${tmpdir}/tempfile/stderr" &
+    sync_pid=$!
+    start=$(date +%s.%N)
+    saw_temp=0
+    saw_124=0
+    while true; do
+        now=$(date +%s.%N)
+        elapsed=$(awk -v s="${start}" -v n="${now}" 'BEGIN { printf "%.2f", n - s }')
+        if [[ "${saw_temp}" -eq 0 ]] && find "${tf_stage}" -name '.in.payload.dat' | grep -q .; then
+            saw_temp=1
+        fi
+        log=$(find "${tf_log}" -maxdepth 1 -name 'sftp_sync_*.log' -type f | head -1)
+        if [[ -n "${log}" ]] && grep -q "failed with exit code 124" "${log}"; then
+            saw_124=1
+        fi
+        if [[ "${saw_temp}" -eq 1 && "${saw_124}" -eq 1 ]]; then
+            break
+        fi
+        if ! kill -0 "${sync_pid}" 2>/dev/null; then
+            fail "temp-file: sync exited before a killed transfer (${elapsed}s)"
+        fi
+        if awk -v e="${elapsed}" 'BEGIN { exit !(e > 20) }'; then
+            echo "staging:" >&2
+            find "${tf_stage}" -printf '%s %f\n' >&2 || true
+            fail "temp-file: no killed partial within 20s (temp=${saw_temp} exit124=${saw_124})"
+        fi
+        sleep 0.05
+    done
+    if find "${tf_stage}" -name 'payload.dat' | grep -q .; then
+        find "${tf_stage}" -printf '%s %f\n' >&2
+        fail "temp-file: killed transfer left payload.dat under its final name"
+    fi
+    grep -q "xfer:use-temp-file yes" "${log}" || fail "temp-file: setting was not logged"
+    echo "temp-file: .in.payload.dat present, payload.dat absent, exit 124 in ${elapsed}s"
+    echo "----- temp-file staging -----"
+    find "${tf_stage}" -printf '%s %f\n' | sort
+    kill -TERM "${sync_pid}" 2>/dev/null || true
+    wait "${sync_pid}" 2>/dev/null || true
+    sync_pid=
+    kill -TERM "${proxy_pid}" 2>/dev/null || true
+    wait "${proxy_pid}" 2>/dev/null || true
+    proxy_pid=
+    pkill -f "sftp://127.0.0.1:${proxy_port}" 2>/dev/null || true
+    sudo -n kill "$(cat "${sshd_pidfile}")" 2>/dev/null || true
+    sshd_pidfile=
+    sudo -n userdel -f "${sftp_user}" 2>/dev/null || true
+    sftp_user=
+    sudo -n rm -rf "${chroot_dir}"
+    chroot_dir=
+    log=
+fi
 
 echo "=== stalled handshake (accept, no SSH banner) ==="
 python3 - "${tmpdir}/port" << 'PY' &
