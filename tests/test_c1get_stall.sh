@@ -21,6 +21,7 @@ proxy_pid=
 sshd_pidfile=
 chroot_dir=
 sftp_user=
+created_sftp_user=
 
 cleanup() {
     local rc=$?
@@ -48,8 +49,8 @@ cleanup() {
     if [[ -n "${sshd_pidfile}" && -f "${sshd_pidfile}" ]]; then
         sudo -n kill "$(cat "${sshd_pidfile}")" 2>/dev/null || true
     fi
-    if [[ -n "${sftp_user}" ]]; then
-        sudo -n userdel -f "${sftp_user}" 2>/dev/null || true
+    if [[ -n "${created_sftp_user}" ]]; then
+        sudo -n userdel -f "${created_sftp_user}" 2>/dev/null || true
     fi
     if [[ -n "${chroot_dir}" ]]; then
         sudo -n rm -rf "${chroot_dir}"
@@ -341,20 +342,58 @@ echo "----- missing lftp log -----"
 cat "${log}"
 log=
 
+# publish_files must copy real files and leave lftp's .in.* partials behind.
+echo "=== publish_files skips .in.* partials ==="
+pub_stage="${tmpdir}/publish/staging"
+pub_dest="${tmpdir}/publish/files"
+pub_log="${tmpdir}/publish/publish.log"
+mkdir -p "${pub_stage}/sub" "${pub_dest}"
+printf 'hello\n' > "${pub_stage}/notes.txt"
+printf 'partial\n' > "${pub_stage}/.in.notes.txt"
+printf 'keep\n' > "${pub_stage}/sub/keep.txt"
+printf 'partial\n' > "${pub_stage}/sub/.in.other.dat"
+printf 'stale\n' > "${pub_dest}/.in.already.dat"
+: > "${pub_log}"
+bash --noprofile --norc -c '
+set -u
+eval "$(awk "
+  /^log\(\)/ || /^publish_files\(\)/ {capture=1}
+  capture {print}
+  capture && /^}$/ {capture=0}
+" "$1")"
+LOG_FILE=$3
+publish_files "$2" "$4"
+' _ "${script}" "${pub_stage}" "${pub_log}" "${pub_dest}" || fail "publish_files failed"
+[[ -f "${pub_dest}/notes.txt" ]] || fail "publish_files did not publish notes.txt"
+[[ -f "${pub_dest}/sub/keep.txt" ]] || fail "publish_files did not publish sub/keep.txt"
+cmp -s "${pub_stage}/notes.txt" "${pub_dest}/notes.txt" || fail "published notes.txt differs"
+cmp -s "${pub_stage}/sub/keep.txt" "${pub_dest}/sub/keep.txt" || fail "published keep.txt differs"
+if find "${pub_dest}" -name '.in.*' | grep -q .; then
+    find "${pub_dest}" -name '.in.*' >&2
+    fail "publish_files published a .in.* partial"
+fi
+echo "publish_files: published notes.txt and sub/keep.txt, ignored .in.*"
+
 # A killed mirror must not leave the final name. lftp writes .in.<basename>
-# and renames it only when the transfer finishes.
+# and renames it only when the transfer finishes. Opt in: this creates a
+# local user and starts sshd.
 echo "=== killed transfer leaves no final file ==="
-if [[ ! -x /usr/sbin/sshd ]] || ! sudo -n true 2>/dev/null; then
+if [[ "${C1_TEST_PRIVILEGED:-}" != 1 ]]; then
+    echo "SKIP temp-file: set C1_TEST_PRIVILEGED=1 to run the sshd/c1sftp case"
+elif [[ ! -x /usr/sbin/sshd ]] || ! sudo -n true 2>/dev/null; then
     echo "SKIP temp-file: sshd or passwordless sudo is not available"
+elif id -u c1sftp >/dev/null 2>&1; then
+    echo "FAIL: user c1sftp already exists; refusing to delete or reuse it" >&2
+    exit 1
 else
-    sftp_user=c1sftp
     chroot_dir=$(sudo -n mktemp -d /home/c1sftp-root.XXXXXX) || fail "could not create a root-owned chroot"
     sudo -n mkdir -p "${chroot_dir}/incoming" /run/sshd
     sudo -n chown root:root "${chroot_dir}"
     sudo -n chmod 755 "${chroot_dir}"
     sudo -n dd if=/dev/urandom of="${chroot_dir}/incoming/payload.dat" bs=1024 count=2048 status=none
-    sudo -n userdel -f "${sftp_user}" 2>/dev/null || true
-    sudo -n useradd -M -d /incoming -s /usr/sbin/nologin "${sftp_user}"
+    sudo -n useradd -M -d /incoming -s /usr/sbin/nologin c1sftp || fail "could not create user c1sftp"
+    created_sftp_user=c1sftp
+    sftp_user=c1sftp
     sudo -n chown -R "${sftp_user}:${sftp_user}" "${chroot_dir}/incoming"
     echo "${sftp_user}:fakepass" | sudo -n chpasswd
     ssh-keygen -t ed25519 -f "${tmpdir}/hostkey" -N '' -q
@@ -482,7 +521,8 @@ PY
     pkill -f "sftp://127.0.0.1:${proxy_port}" 2>/dev/null || true
     sudo -n kill "$(cat "${sshd_pidfile}")" 2>/dev/null || true
     sshd_pidfile=
-    sudo -n userdel -f "${sftp_user}" 2>/dev/null || true
+    sudo -n userdel -f "${created_sftp_user}" 2>/dev/null || true
+    created_sftp_user=
     sftp_user=
     sudo -n rm -rf "${chroot_dir}"
     chroot_dir=

@@ -151,7 +151,8 @@ run_sftp() {
 # Mirror keeps the remote names. Property/ertv1109.dat and Utilities/ertv1109.dat
 # would be indistinguishable once staff download them, so publish a copy whose
 # name starts with the folder it came from. Staging stays a faithful mirror so
-# --delete does not treat those renamed copies as extras.
+# --delete does not treat those renamed copies as extras. lftp partials are
+# named .in.<basename>; they stay in staging and are not published.
 publish_files() {
     local staging="${1%/}"
     local dest_root="${2%/}"
@@ -179,7 +180,7 @@ publish_files() {
             fi
         fi
         printf '%s\0' "$target_rel" >> "$manifest"
-    done < <(find "$staging" -type f -print0)
+    done < <(find "$staging" -type f ! -name '.in.*' -print0)
 
     while IFS= read -r -d '' existing; do
         existing_rel="${existing#"$dest_root"/}"
